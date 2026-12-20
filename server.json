@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.vikasnarayantripathi/cloud-waste-detector",
+  "title": "Cloud Waste Detector",
+  "description": "Find AWS waste (idle EC2, unattached EBS, unused IPs, old snapshots), ranked by dollars. Read-only.",
+  "websiteUrl": "https://cloudwastedetector.pages.dev",
+  "repository": {
+    "url": "https://github.com/vikasnarayantripathi/cloudwaste",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "cloud-waste-detector-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        {
+          "name": "AWS_PROFILE",
+          "description": "AWS CLI profile to scan with. Leave empty to use the default credential chain.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AWS_REGION",
+          "description": "Default region to scan, e.g. us-east-1.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

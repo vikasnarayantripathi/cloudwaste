@@ -1,0 +1,30 @@
+# .github/workflows/aws-waste.yml
+# Weekly read-only AWS waste scan. No AWS keys are stored in GitHub:
+# the job signs in with OIDC using the role from iam/github-oidc-role.yaml.
+name: AWS waste scan
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"   # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # needed for OIDC
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/CloudWasteDetectorGitHubReadOnly
+          aws-region: us-east-1
+
+      - uses: vikasnarayantripathi/cloudwaste@v1
+        id: waste
+        with:
+          all-regions: "true"
+          fail-over: "500"   # optional: fail if waste is above $500/month
+
+      - run: echo "Waste is about ${{ steps.waste.outputs.monthly-waste }} USD/month"

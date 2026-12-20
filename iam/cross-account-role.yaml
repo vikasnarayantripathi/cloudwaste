@@ -1,0 +1,58 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Cloud Waste Detector - read-only scanner role (cross-account).
+  Creates an IAM role that the Cloud Waste Detector service can assume to scan
+  for idle and unattached resources. It cannot create, change or delete anything.
+  Delete this stack at any time to revoke access.
+
+Parameters:
+  ScannerAccountId:
+    Type: String
+    AllowedPattern: "^[0-9]{12}$"
+    Description: AWS account ID that runs the Cloud Waste Detector service (prefilled by the setup link).
+  ExternalId:
+    Type: String
+    MinLength: 16
+    NoEcho: true
+    Description: Unique ID issued to you by Cloud Waste Detector (prefilled by the setup link). Do not share it.
+
+Resources:
+  CloudWasteDetectorReadOnlyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CloudWasteDetectorReadOnly
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${ScannerAccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: CloudWasteDetectorScan
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadOnlyWasteScan
+                Effect: Allow
+                Action:
+                  - ec2:DescribeRegions
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeSnapshots
+                  - ec2:DescribeImages
+                  - cloudwatch:GetMetricStatistics
+                Resource: "*"
+      Tags:
+        - Key: managed-by
+          Value: cloud-waste-detector
+
+Outputs:
+  RoleArn:
+    Description: Paste this into Cloud Waste Detector (or pass it as role_arn in the API).
+    Value: !GetAtt CloudWasteDetectorReadOnlyRole.Arn
