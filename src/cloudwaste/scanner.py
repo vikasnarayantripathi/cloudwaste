@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from . import pricing
 
@@ -24,6 +24,12 @@ CHECKS = {
     "unattached_ebs": "EBS volumes not attached to any instance",
     "unused_eip": "Elastic IPs not associated with anything",
     "old_snapshot": "EBS snapshots older than the age limit",
+    "idle_nat_gateway": "NAT Gateways with almost no traffic",
+    "idle_load_balancer": "Load balancers with no targets or no traffic",
+    "idle_rds": "RDS databases with no connections, or stopped but still paying for storage",
+    "gp2_to_gp3": "In-use gp2 volumes that would cost less as gp3",
+    "old_ami": "Your AMIs older than the age limit that no instance uses",
+    "log_no_retention": "CloudWatch log groups that keep logs forever",
 }
 
 
@@ -53,6 +59,9 @@ class ScanOptions:
     idle_cpu_percent: float = 5.0
     idle_days: int = 14
     snapshot_age_days: int = 90
+    ami_age_days: int = 180
+    nat_idle_gb: float = 1.0
+    log_min_gb: float = 1.0
     checks: list[str] | None = None
 
 
@@ -294,11 +303,250 @@ def check_stopped_ec2(region: str, instances: list[dict], volumes: list[dict],
     return findings
 
 
+def _metric_total(cw, namespace: str, metric: str, dims: list[dict], days: int,
+                  stat: str = "Sum") -> float | None:
+    """Sum (or max) of a CloudWatch metric over the last `days`. None = no datapoints."""
+    end = _now()
+    resp = cw.get_metric_statistics(
+        Namespace=namespace, MetricName=metric, Dimensions=dims,
+        StartTime=end - dt.timedelta(days=days), EndTime=end,
+        Period=86400, Statistics=[stat])
+    points = resp.get("Datapoints", [])
+    if not points:
+        return None
+    values = [p[stat] for p in points]
+    return float(sum(values) if stat == "Sum" else max(values))
+
+
+def _older_than(ts, days: int) -> bool:
+    return bool(ts) and ts <= _now() - dt.timedelta(days=days)
+
+
+def check_idle_nat_gateway(region: str, ec2, cw, opts: ScanOptions, **_) -> list[Finding]:
+    findings = []
+    pages = ec2.get_paginator("describe_nat_gateways").paginate(
+        Filters=[{"Name": "state", "Values": ["available"]}])
+    for page in pages:
+        for n in page.get("NatGateways", []):
+            if not _older_than(n.get("CreateTime"), opts.idle_days):
+                continue
+            dims = [{"Name": "NatGatewayId", "Value": n["NatGatewayId"]}]
+            out_b = _metric_total(cw, "AWS/NATGateway", "BytesOutToDestination", dims,
+                                  opts.idle_days) or 0
+            in_b = _metric_total(cw, "AWS/NATGateway", "BytesInFromSource", dims,
+                                 opts.idle_days) or 0
+            gb = (out_b + in_b) / 1024 ** 3
+            if gb >= opts.nat_idle_gb:
+                continue
+            public = n.get("ConnectivityType", "public") == "public"
+            cost = pricing.hourly_to_monthly(pricing.NAT_GATEWAY_HOUR)
+            if public:
+                cost = round(cost + pricing.eip_monthly(), 2)
+            findings.append(Finding(
+                check="idle_nat_gateway", region=region, resource_id=n["NatGatewayId"],
+                resource_type="nat_gateway", name=_name_tag(n.get("Tags")),
+                monthly_cost_usd=cost,
+                reason=f"{gb:.2f} GB through it in {opts.idle_days} days",
+                recommendation="Delete it if nothing private needs the internet, or share "
+                               "one NAT Gateway per VPC; use VPC endpoints for S3/DynamoDB.",
+                details={"vpc_id": n.get("VpcId"), "subnet_id": n.get("SubnetId"),
+                         "gb_processed": round(gb, 3), "connectivity": n.get("ConnectivityType")},
+            ))
+    return findings
+
+
+def check_idle_load_balancer(region: str, elbv2, elb, cw, opts: ScanOptions,
+                             **_) -> list[Finding]:
+    findings = []
+    hourly = {"application": pricing.ALB_HOUR, "network": pricing.NLB_HOUR,
+              "gateway": pricing.GWLB_HOUR}
+    for page in elbv2.get_paginator("describe_load_balancers").paginate():
+        for lb in page.get("LoadBalancers", []):
+            if not _older_than(lb.get("CreatedTime"), opts.idle_days):
+                continue
+            arn, kind = lb["LoadBalancerArn"], lb.get("Type", "application")
+            try:
+                tgs = elbv2.describe_target_groups(LoadBalancerArn=arn).get("TargetGroups", [])
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "TargetGroupNotFound":
+                    raise
+                tgs = []
+            targets = 0
+            for tg in tgs:
+                targets += len(elbv2.describe_target_health(
+                    TargetGroupArn=tg["TargetGroupArn"]).get("TargetHealthDescriptions", []))
+            reason = None
+            if targets == 0:
+                reason = f"{kind} load balancer with no registered targets"
+            elif kind in ("application", "network"):
+                ns, metric = (("AWS/ApplicationELB", "RequestCount") if kind == "application"
+                              else ("AWS/NetworkELB", "NewFlowCount"))
+                dim = arn.split(":loadbalancer/", 1)[-1]
+                total = _metric_total(cw, ns, metric, [{"Name": "LoadBalancer", "Value": dim}],
+                                      opts.idle_days)
+                if not total:
+                    reason = f"{kind} load balancer, no traffic in {opts.idle_days} days"
+            if not reason:
+                continue
+            findings.append(Finding(
+                check="idle_load_balancer", region=region, resource_id=lb["LoadBalancerName"],
+                resource_type=f"{kind}_load_balancer", name=lb["LoadBalancerName"],
+                monthly_cost_usd=pricing.hourly_to_monthly(hourly.get(kind, pricing.ALB_HOUR)),
+                reason=reason,
+                recommendation="Delete it if no DNS record or app points at it any more.",
+                details={"arn": arn, "dns_name": lb.get("DNSName"), "targets": targets,
+                         "cost_note": "Hourly charge only; capacity units come on top."},
+            ))
+    for page in elb.get_paginator("describe_load_balancers").paginate():
+        for lb in page.get("LoadBalancerDescriptions", []):
+            if not _older_than(lb.get("CreatedTime"), opts.idle_days):
+                continue
+            name = lb["LoadBalancerName"]
+            reason = None
+            if not lb.get("Instances"):
+                reason = "Classic load balancer with no instances"
+            else:
+                total = _metric_total(cw, "AWS/ELB", "RequestCount",
+                                      [{"Name": "LoadBalancerName", "Value": name}],
+                                      opts.idle_days)
+                if not total:
+                    reason = f"Classic load balancer, no requests in {opts.idle_days} days"
+            if not reason:
+                continue
+            findings.append(Finding(
+                check="idle_load_balancer", region=region, resource_id=name,
+                resource_type="classic_load_balancer", name=name,
+                monthly_cost_usd=pricing.hourly_to_monthly(pricing.CLB_HOUR),
+                reason=reason,
+                recommendation="Delete it, or migrate what still uses it to an ALB/NLB.",
+                details={"dns_name": lb.get("DNSName"), "instances": len(lb.get("Instances", []))},
+            ))
+    return findings
+
+
+def check_idle_rds(region: str, rds, cw, opts: ScanOptions, **_) -> list[Finding]:
+    findings = []
+    for page in rds.get_paginator("describe_db_instances").paginate():
+        for db in page.get("DBInstances", []):
+            status = db.get("DBInstanceStatus")
+            cls, engine = db.get("DBInstanceClass"), db.get("Engine", "")
+            multi = bool(db.get("MultiAZ"))
+            aurora = engine.startswith("aurora")
+            base = dict(check="idle_rds", region=region,
+                        resource_id=db["DBInstanceIdentifier"], resource_type="rds_instance",
+                        name=db["DBInstanceIdentifier"])
+            details = {"engine": engine, "instance_class": cls, "multi_az": multi,
+                       "allocated_gb": db.get("AllocatedStorage"),
+                       "price_known": cls in pricing.RDS_HOUR}
+            storage_args = (cls, multi, db.get("StorageType"),
+                            0 if aurora else db.get("AllocatedStorage"), db.get("Iops"))
+            if status == "stopped":
+                cost = pricing.rds_monthly(*storage_args, include_instance=False)
+                if not cost:
+                    continue
+                findings.append(Finding(**base, monthly_cost_usd=cost,
+                    reason=f"Stopped {cls}, still paying for "
+                           f"{db.get('AllocatedStorage')} GB of storage (AWS restarts it after 7 days)",
+                    recommendation="Take a final snapshot and delete it if it is not needed.",
+                    details=details))
+                continue
+            if status != "available" or not _older_than(db.get("InstanceCreateTime"),
+                                                         opts.idle_days):
+                continue
+            peak = _metric_total(cw, "AWS/RDS", "DatabaseConnections",
+                                 [{"Name": "DBInstanceIdentifier",
+                                   "Value": db["DBInstanceIdentifier"]}],
+                                 opts.idle_days, stat="Maximum")
+            if peak is None or peak > 0:
+                continue
+            findings.append(Finding(**base, monthly_cost_usd=pricing.rds_monthly(*storage_args),
+                reason=f"{cls}{' Multi-AZ' if multi else ''} {engine}, zero connections "
+                       f"in {opts.idle_days} days",
+                recommendation="Snapshot and delete it, or stop it while you decide.",
+                details=details))
+    return findings
+
+
+def check_gp2_to_gp3(region: str, volumes: list[dict], **_) -> list[Finding]:
+    findings = []
+    for v in volumes:
+        if v.get("VolumeType") != "gp2" or v.get("State") != "in-use":
+            continue  # unattached gp2 is already reported by unattached_ebs
+        size = v.get("Size", 0)
+        saving, iops, tput = pricing.gp2_to_gp3_savings(size)
+        if saving < 0.5:
+            continue
+        findings.append(Finding(
+            check="gp2_to_gp3", region=region, resource_id=v["VolumeId"],
+            resource_type="ebs_volume", name=_name_tag(v.get("Tags")),
+            monthly_cost_usd=saving,
+            reason=f"{size} GiB gp2; gp3 with the same {iops} IOPS / {tput} MiB/s costs less",
+            recommendation="Modify the volume type to gp3 in place (no downtime, no detach).",
+            details={"size_gib": size, "gp3_iops": iops, "gp3_throughput": tput,
+                     "attached_to": [a.get("InstanceId") for a in v.get("Attachments", [])]},
+        ))
+    return findings
+
+
+def check_old_ami(region: str, ec2, instances: list[dict], opts: ScanOptions,
+                  **_) -> list[Finding]:
+    in_use = {i.get("ImageId") for i in instances}
+    findings = []
+    for img in ec2.describe_images(Owners=["self"]).get("Images", []):
+        if img["ImageId"] in in_use:
+            continue
+        created = img.get("CreationDate")
+        if not created:
+            continue
+        created_dt = dt.datetime.fromisoformat(created.replace("Z", "+00:00"))
+        if not _older_than(created_dt, opts.ami_age_days):
+            continue
+        sizes = [b["Ebs"].get("VolumeSize", 0) for b in img.get("BlockDeviceMappings", [])
+                 if b.get("Ebs", {}).get("SnapshotId")]
+        age = (_now() - created_dt).days
+        findings.append(Finding(
+            check="old_ami", region=region, resource_id=img["ImageId"],
+            resource_type="ami", name=img.get("Name"),
+            monthly_cost_usd=pricing.snapshot_monthly(sum(sizes)),
+            reason=f"{age} days old, not used by any instance here, "
+                   f"{len(sizes)} snapshot(s) / {sum(sizes)} GiB",
+            recommendation="Check launch templates and Auto Scaling groups, then deregister "
+                           "it and delete its snapshots.",
+            details={"age_days": age, "snapshot_gib": sum(sizes), "cost_is_upper_bound": True},
+        ))
+    return findings
+
+
+def check_log_no_retention(region: str, logs, opts: ScanOptions, **_) -> list[Finding]:
+    findings = []
+    for page in logs.get_paginator("describe_log_groups").paginate():
+        for g in page.get("logGroups", []):
+            if g.get("retentionInDays"):
+                continue
+            gb = (g.get("storedBytes") or 0) / 1024 ** 3
+            if gb < opts.log_min_gb:
+                continue
+            findings.append(Finding(
+                check="log_no_retention", region=region, resource_id=g["logGroupName"],
+                resource_type="log_group", name=None,
+                monthly_cost_usd=round(gb * pricing.LOGS_GB_MONTH, 2),
+                reason=f"{gb:,.1f} GB stored, retention 'never expire'",
+                recommendation="Set a retention period (for example 30 or 90 days); "
+                               "the bill keeps growing every month until you do.",
+                details={"stored_gb": round(gb, 2), "growing": True},
+            ))
+    return findings
+
+
 def scan_region(session: boto3.Session, region: str, opts: ScanOptions) -> tuple[
         list[Finding], list[dict[str, str]]]:
     wanted = set(opts.checks or CHECKS)
     ec2 = session.client("ec2", region_name=region, config=BOTO_CONFIG)
     cw = session.client("cloudwatch", region_name=region, config=BOTO_CONFIG)
+
+    def client(name: str):
+        return session.client(name, region_name=region, config=BOTO_CONFIG)
+
     findings: list[Finding] = []
     errors: list[dict[str, str]] = []
     cache: dict[str, Any] = {}
@@ -315,6 +563,13 @@ def scan_region(session: boto3.Session, region: str, opts: ScanOptions) -> tuple
         ("unattached_ebs", lambda: check_unattached_ebs(region, lazy("v", lambda: _volumes(ec2)))),
         ("unused_eip", lambda: check_unused_eip(region, ec2)),
         ("old_snapshot", lambda: check_old_snapshots(region, ec2, opts)),
+        ("idle_nat_gateway", lambda: check_idle_nat_gateway(region, ec2, cw, opts)),
+        ("idle_load_balancer", lambda: check_idle_load_balancer(
+            region, client("elbv2"), client("elb"), cw, opts)),
+        ("idle_rds", lambda: check_idle_rds(region, client("rds"), cw, opts)),
+        ("gp2_to_gp3", lambda: check_gp2_to_gp3(region, lazy("v", lambda: _volumes(ec2)))),
+        ("old_ami", lambda: check_old_ami(region, ec2, lazy("i", lambda: _instances(ec2)), opts)),
+        ("log_no_retention", lambda: check_log_no_retention(region, client("logs"), opts)),
     ]
     for name, run in runners:
         if name not in wanted:
@@ -324,6 +579,9 @@ def scan_region(session: boto3.Session, region: str, opts: ScanOptions) -> tuple
         except ClientError as e:
             errors.append({"region": region, "check": name,
                            "error": e.response.get("Error", {}).get("Code", str(e))})
+        except EndpointConnectionError:
+            errors.append({"region": region, "check": name,
+                           "error": "could not reach the AWS endpoint (service not in this region?)"})
     return findings, errors
 
 

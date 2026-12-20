@@ -1,5 +1,5 @@
 name: "AWS Waste Scan by Cloud Waste Detector"
-description: "Read-only scan for idle EC2, unattached EBS, unused Elastic IPs and old snapshots, ranked by monthly dollars."
+description: "Read-only AWS waste scan (idle EC2, RDS, NAT, load balancers, EBS, gp2, IPs, snapshots, AMIs, logs) ranked by monthly dollars, with a weekly Slack digest."
 author: "Cloud Waste Detector"
 branding:
   icon: "dollar-sign"
@@ -15,7 +15,7 @@ inputs:
     required: false
     default: "false"
   checks:
-    description: "Comma separated subset of: idle_ec2, stopped_ec2, unattached_ebs, unused_eip, old_snapshot. Empty = all."
+    description: "Comma separated subset of: idle_ec2, stopped_ec2, unattached_ebs, unused_eip, old_snapshot, idle_nat_gateway, idle_load_balancer, idle_rds, gp2_to_gp3, old_ami, log_no_retention. Empty = all."
     required: false
     default: ""
   idle-cpu:
@@ -32,6 +32,14 @@ inputs:
     default: ""
   summary:
     description: "Write a Markdown report to the job summary (true/false)."
+    required: false
+    default: "true"
+  slack-webhook:
+    description: "Slack incoming webhook URL (pass it from a secret). Sends the Weekly Waste Watch digest. Empty = no Slack."
+    required: false
+    default: ""
+  compare-previous:
+    description: "Keep the last report in the Actions cache and show what is new or cleaned up since the previous run (true/false)."
     required: false
     default: "true"
   python-version:
@@ -61,6 +69,14 @@ runs:
       shell: bash
       run: python -m pip install --quiet --disable-pip-version-check "${GITHUB_ACTION_PATH}"
 
+    - name: Restore previous report
+      if: inputs.compare-previous == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/cloudwaste-last
+        key: cloudwaste-report-${{ github.run_id }}
+        restore-keys: cloudwaste-report-
+
     - name: Scan AWS (read-only)
       id: scan
       shell: bash
@@ -72,6 +88,7 @@ runs:
         IN_SNAP_DAYS: ${{ inputs.snapshot-days }}
         IN_FAIL_OVER: ${{ inputs.fail-over }}
         IN_SUMMARY: ${{ inputs.summary }}
+        IN_SLACK: ${{ inputs.slack-webhook }}
       run: |
         set -euo pipefail
         args=(scan --quiet --idle-cpu "$IN_IDLE_CPU" --snapshot-days "$IN_SNAP_DAYS")
@@ -89,9 +106,17 @@ runs:
             fh.write(f"report-path={sys.argv[1]}\n")
         print(f"Estimated waste: ${d['total_monthly_waste_usd']:,.2f}/month, {d['finding_count']} resources")
         PY
+        prev="${RUNNER_TEMP}/cloudwaste-last/report.json"
         if [ "$IN_SUMMARY" = "true" ]; then
           cloudwaste render "$report" --format markdown --source github-action >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$prev" ]; then
+            { echo; echo "**Week over week:** $(cloudwaste digest "$report" --previous "$prev" --print text --source github-action | sed -n 5p)"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
         fi
+        if [ -n "$IN_SLACK" ]; then
+          SLACK_WEBHOOK_URL="$IN_SLACK" cloudwaste digest "$report" --previous "$prev" --source github-action
+        fi
+        mkdir -p "${RUNNER_TEMP}/cloudwaste-last" && cp "$report" "$prev"
         if [ -n "$IN_FAIL_OVER" ]; then
           python - "$report" "$IN_FAIL_OVER" <<'PY'
         import json, sys
@@ -101,3 +126,10 @@ runs:
             sys.exit(f"Monthly waste ${total:,.2f} is above fail-over ${limit:,.2f}")
         PY
         fi
+
+    - name: Save report for next run
+      if: always() && inputs.compare-previous == 'true' && steps.scan.outcome != 'skipped'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/cloudwaste-last
+        key: cloudwaste-report-${{ github.run_id }}

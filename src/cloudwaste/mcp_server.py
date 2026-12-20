@@ -23,8 +23,9 @@ server = MCPServer(
     version=__version__,
     website_url="https://cloudwastedetector.pages.dev",
     instructions=(
-        "Scans the user's AWS account for waste (idle EC2, stopped EC2 with EBS, unattached "
-        "EBS volumes, unused Elastic IPs, old snapshots) and ranks it by estimated monthly "
+        "Scans the user's AWS account for waste (idle EC2 and RDS, stopped EC2 with EBS, idle "
+        "NAT Gateways and load balancers, unattached EBS, gp2 volumes that should be gp3, "
+        "unused Elastic IPs, old snapshots and AMIs, log groups that never expire) and ranks it by estimated monthly "
         "dollars. Read-only: it never changes or deletes anything. It uses the AWS "
         "credentials configured on the user's machine; never ask the user to paste keys. "
         "Present the biggest savings first and suggest the recommended action for each."),
@@ -38,17 +39,19 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 def scan_aws_waste(regions: list[str] | None = None, all_regions: bool = False,
                    profile: str | None = None, checks: list[str] | None = None,
                    idle_cpu_percent: float = 5.0, idle_days: int = 14,
-                   snapshot_age_days: int = 90, max_findings: int = 100) -> dict[str, Any]:
+                   snapshot_age_days: int = 90, ami_age_days: int = 180,
+                   max_findings: int = 100) -> dict[str, Any]:
     """Scan AWS for wasted spend and return findings ranked by monthly USD.
 
     Args:
         regions: AWS regions to scan, e.g. ["us-east-1"]. Default: the configured region.
         all_regions: Scan every enabled region (slower).
         profile: AWS CLI profile name to use. Default: the default credential chain.
-        checks: Subset of checks: idle_ec2, stopped_ec2, unattached_ebs, unused_eip, old_snapshot.
+        checks: Subset of checks (see list_waste_checks), e.g. ["idle_rds", "gp2_to_gp3"].
         idle_cpu_percent: Average CPU below which a running instance counts as idle.
         idle_days: Days of CPU history to consider.
         snapshot_age_days: Snapshots older than this many days are flagged.
+        ami_age_days: Unused AMIs older than this many days are flagged.
         max_findings: Cap on findings returned (highest cost first).
     """
     if checks:
@@ -59,7 +62,8 @@ def scan_aws_waste(regions: list[str] | None = None, all_regions: bool = False,
         result = scan(ScanOptions(regions=regions, all_regions=all_regions, profile=profile,
                                   checks=checks, idle_cpu_percent=idle_cpu_percent,
                                   idle_days=idle_days,
-                                  snapshot_age_days=snapshot_age_days))
+                                  snapshot_age_days=snapshot_age_days,
+                                  ami_age_days=ami_age_days))
     except NoCredentialsError:
         return {"error": "No AWS credentials found on this machine. Ask the user to run "
                          "`aws configure` or `aws sso login`, or set AWS_PROFILE in this "

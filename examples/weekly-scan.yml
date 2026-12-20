@@ -1,7 +1,7 @@
 # .github/workflows/aws-waste.yml
 # Weekly read-only AWS waste scan. No AWS keys are stored in GitHub:
 # the job signs in with OIDC using the role from iam/github-oidc-role.yaml.
-name: AWS waste scan
+name: Weekly Waste Watch
 
 on:
   schedule:
@@ -26,5 +26,6 @@ jobs:
         with:
           all-regions: "true"
           fail-over: "500"   # optional: fail if waste is above $500/month
+          slack-webhook: ${{ secrets.SLACK_WEBHOOK_URL }}   # optional: weekly digest in Slack
 
       - run: echo "Waste is about ${{ steps.waste.outputs.monthly-waste }} USD/month"

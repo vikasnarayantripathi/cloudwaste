@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 from . import __version__, report
+from .policy import policy_json
 from .scanner import CHECKS, ScanOptions, ScanResult, scan
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cloudwaste",
-        description="Find AWS waste (idle EC2, unattached EBS, unused Elastic IPs, old "
-                    "snapshots) and rank it by dollars. Read-only; runs locally with your "
+        description="Find AWS waste (idle EC2, RDS, NAT Gateways and load balancers, "
+                    "unattached EBS, gp2 volumes, unused Elastic IPs, old snapshots and AMIs, "
+                    "log groups with no retention) and rank it by dollars. Read-only; runs locally with your "
                     "own AWS credentials.")
     p.add_argument("--version", action="version", version=f"cloudwaste {__version__}")
     sub = p.add_subparsers(dest="command")
@@ -34,6 +38,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Days of CPU history to look at (default 14)")
     s.add_argument("--snapshot-days", type=int, default=90,
                    help="Snapshots older than this are flagged (default 90)")
+    s.add_argument("--ami-days", type=int, default=180,
+                   help="Unused AMIs older than this are flagged (default 180)")
+    s.add_argument("--log-min-gb", type=float, default=1.0,
+                   help="Only flag never-expiring log groups above this size (default 1 GB)")
     s.add_argument("-f", "--format", choices=["text", "json", "markdown"], default="text")
     s.add_argument("-o", "--output", help="Write the report to this file")
     s.add_argument("--limit", type=int, default=50, help="Rows to show in text/markdown")
@@ -47,41 +55,73 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("--limit", type=int, default=50)
     rd.add_argument("--source", default="cli", help=argparse.SUPPRESS)
 
+    dg = sub.add_parser("digest", help="Weekly Waste Watch: send a saved report to Slack/email")
+    dg.add_argument("report", help="Path to a JSON report from `scan --format json`")
+    dg.add_argument("--previous", help="Last week's JSON report, to show what is new or fixed")
+    dg.add_argument("--slack-webhook", default=os.environ.get("SLACK_WEBHOOK_URL"),
+                    help="Slack incoming webhook URL (default: $SLACK_WEBHOOK_URL)")
+    dg.add_argument("--email-to", action="append", default=[],
+                    help="Email recipient (repeatable). SMTP settings come from "
+                         "CLOUDWASTE_SMTP_HOST/_PORT/_USER/_PASSWORD/_FROM")
+    dg.add_argument("--print", dest="print_format", choices=["text", "slack", "html"],
+                    help="Print the digest instead of (or as well as) sending it")
+    dg.add_argument("--source", default="digest", help=argparse.SUPPRESS)
+
     sub.add_parser("checks", help="List the checks")
     sub.add_parser("policy", help="Print the minimal read-only IAM policy")
     return p
 
 
-POLICY = """{
-  "Version": "2012-10-17",
-  "Statement": [{
-    "Sid": "CloudWasteDetectorReadOnly",
-    "Effect": "Allow",
-    "Action": [
-      "ec2:DescribeRegions",
-      "ec2:DescribeInstances",
-      "ec2:DescribeVolumes",
-      "ec2:DescribeAddresses",
-      "ec2:DescribeSnapshots",
-      "ec2:DescribeImages",
-      "cloudwatch:GetMetricStatistics"
-    ],
-    "Resource": "*"
-  }]
-}"""
+
+
+def _load(path: str) -> ScanResult:
+    with open(path, encoding="utf-8") as fh:
+        return ScanResult.from_dict(json.load(fh))
+
+
+def _digest(args) -> int:
+    from . import digest
+    current = _load(args.report)
+    previous = None
+    if args.previous and os.path.exists(args.previous):
+        previous = _load(args.previous)
+    sent = False
+    if args.print_format == "slack":
+        print(json.dumps(digest.slack_payload(current, previous, args.source), indent=2))
+    elif args.print_format in ("text", "html"):
+        _, text, html_body = digest.email_content(current, previous, args.source)
+        print(text if args.print_format == "text" else html_body)
+    if args.slack_webhook:
+        digest.send_slack(args.slack_webhook, digest.slack_payload(current, previous, args.source))
+        print("Sent to Slack.", file=sys.stderr)
+        sent = True
+    if args.email_to:
+        cfg = digest.SmtpConfig.from_env()
+        if not cfg:
+            print("Set CLOUDWASTE_SMTP_HOST (and _USER/_PASSWORD/_FROM) to send email.",
+                  file=sys.stderr)
+            return 1
+        subject, text, html_body = digest.email_content(current, previous, args.source)
+        digest.send_email(cfg, args.email_to, subject, text, html_body)
+        print(f"Emailed {len(args.email_to)} recipient(s).", file=sys.stderr)
+        sent = True
+    if not sent and not args.print_format:
+        print(digest.email_content(current, previous, args.source)[1])
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "checks":
         for k, v in CHECKS.items():
-            print(f"{k:16} {v}")
+            print(f"{k:20} {v}")
         return 0
     if args.command == "policy":
-        print(POLICY)
+        print(policy_json())
         return 0
+    if args.command == "digest":
+        return _digest(args)
     if args.command == "render":
-        import json
         with open(args.report, encoding="utf-8") as fh:
             result = ScanResult.from_dict(json.load(fh))
         if args.format == "markdown":
@@ -97,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                        profile=args.profile, role_arn=args.role_arn,
                        external_id=args.external_id, idle_cpu_percent=args.idle_cpu,
                        idle_days=args.idle_days, snapshot_age_days=args.snapshot_days,
+                       ami_age_days=args.ami_days, log_min_gb=args.log_min_gb,
                        checks=args.checks)
     progress = None if args.quiet else (lambda reg: print(f"Scanning {reg}...", file=sys.stderr))
     try:

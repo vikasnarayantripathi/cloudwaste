@@ -3,7 +3,8 @@
 <!-- mcp-name: io.github.vikasnarayantripathi/cloud-waste-detector -->
 
 Ask Claude, Cursor or any MCP client "how much am I wasting on AWS?" and get a ranked list of
-idle EC2 instances, unattached EBS volumes, unused Elastic IPs and old snapshots, with an
+idle EC2 and RDS, idle NAT Gateways and load balancers, unattached or gp2 EBS volumes,
+unused Elastic IPs, old snapshots and AMIs, and log groups that never expire, with an
 estimated monthly dollar figure for each.
 
 - **Read-only.** Only `Describe*` and `GetMetricStatistics` calls. Nothing is changed.

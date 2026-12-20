@@ -6,7 +6,8 @@ Free, open-source and **read-only**. One scanner, three ways to run it:
 |---|---|---|
 | **CLI** | A quick look at your account from the terminal | `pip install cloud-waste-detector` |
 | **MCP server** | Ask Claude, Cursor or any AI assistant about your AWS waste | `uvx cloud-waste-detector-mcp` |
-| **GitHub Action** | A weekly scan in CI, with a report in the job summary | `uses: vikasnarayantripathi/cloudwaste@v1` |
+| **GitHub Action** | A weekly scan in CI, with a report in the job summary and Slack | `uses: vikasnarayantripathi/cloudwaste@v1` |
+| **Weekly Waste Watch** | A weekly Slack or email digest: what is new, what got cleaned up | `cloudwaste digest` |
 
 It finds:
 
@@ -17,6 +18,12 @@ It finds:
 | `unattached_ebs` | EBS volumes not attached to anything | GB, IOPS and throughput price |
 | `unused_eip` | Elastic IPs not associated with anything | $0.005/hour public IPv4 |
 | `old_snapshot` | Your snapshots older than 90 days (not used by your AMIs) | $0.05/GB-month |
+| `idle_nat_gateway` | NAT Gateways that moved under 1 GB in 14 days | $0.045/hour + its public IPv4 |
+| `idle_load_balancer` | ALB/NLB/Classic load balancers with no targets or no traffic in 14 days | Hourly price (capacity units extra) |
+| `idle_rds` | RDS instances with zero connections in 14 days, or stopped but still paying for storage | Instance hourly price (×2 Multi-AZ) + storage |
+| `gp2_to_gp3` | In-use gp2 volumes; gp3 with the same IOPS and throughput is cheaper | The monthly difference |
+| `old_ami` | Your AMIs older than 180 days that no instance in the region uses | Their snapshot storage (upper bound) |
+| `log_no_retention` | CloudWatch log groups over 1 GB set to "never expire" | $0.03/GB-month, growing every month |
 
 Example output (illustrative numbers):
 
@@ -37,7 +44,8 @@ Estimated waste: $1,284.70/month ($15,416.40/year) across 23 resources
 
 - The scanner runs **on your machine or your CI runner** and talks straight to AWS with the
   credentials you already have. Nothing is uploaded to us or anyone else.
-- It only makes `Describe*` and `cloudwatch:GetMetricStatistics` calls. It cannot change or
+- It only makes `Describe*` (EC2, ELB, RDS, CloudWatch Logs) and
+  `cloudwatch:GetMetricStatistics` calls. It cannot change or
   delete anything. Run `cloudwaste policy` to print the exact IAM policy
   ([iam/policy.json](iam/policy.json)).
 - In GitHub Actions use OIDC ([iam/github-oidc-role.yaml](iam/github-oidc-role.yaml)), so no
@@ -60,8 +68,29 @@ cloudwaste checks                          # list checks
 cloudwaste policy                          # print the minimal IAM policy
 ```
 
-Tune the thresholds with `--idle-cpu 10`, `--idle-days 30` and `--snapshot-days 180`, or run
-only some checks with `--check unattached_ebs --check unused_eip`.
+Tune the thresholds with `--idle-cpu 10`, `--idle-days 30`, `--snapshot-days 180`,
+`--ami-days 365` and `--log-min-gb 5`, or run only some checks with
+`--check unattached_ebs --check gp2_to_gp3`.
+
+## Weekly Waste Watch (Slack and email digest)
+
+Save each scan as JSON and let `cloudwaste digest` tell you what changed since last week:
+
+```bash
+cloudwaste scan --all-regions -f json -o this-week.json
+cloudwaste digest this-week.json --previous last-week.json \
+  --slack-webhook "$SLACK_WEBHOOK_URL"          # a Slack incoming webhook
+cloudwaste digest this-week.json --previous last-week.json --email-to ops@example.com
+cloudwaste digest this-week.json --print slack   # preview the Slack message as JSON
+```
+
+The digest shows the total, the resources that are **new this week**, what got **cleaned up**,
+the biggest items and a per-check breakdown. Email uses your own SMTP server, set with
+`CLOUDWASTE_SMTP_HOST`, `CLOUDWASTE_SMTP_PORT` (587), `CLOUDWASTE_SMTP_USER`,
+`CLOUDWASTE_SMTP_PASSWORD` and `CLOUDWASTE_SMTP_FROM`.
+
+The GitHub Action below does all of this for you every Monday, keeping last week's report
+in the Actions cache.
 
 ## MCP server (Claude, Cursor, Windsurf, VS Code)
 
@@ -112,6 +141,7 @@ jobs:
         with:
           all-regions: "true"
           fail-over: "500"
+          slack-webhook: ${{ secrets.SLACK_WEBHOOK_URL }}   # optional weekly digest
 ```
 
 | Input | Default | Meaning |
@@ -123,6 +153,8 @@ jobs:
 | `snapshot-days` | `90` | Snapshot age limit |
 | `fail-over` | empty | Fail the job above this monthly USD |
 | `summary` | `true` | Write the Markdown report to the job summary |
+| `slack-webhook` | empty | Slack incoming webhook (from a secret) for the weekly digest |
+| `compare-previous` | `true` | Cache the report and show what changed since the last run |
 
 Outputs: `monthly-waste`, `finding-count`, `report-path` (full JSON).
 

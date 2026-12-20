@@ -2,21 +2,23 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.vikasnarayantripathi/cloud-waste-detector",
   "title": "Cloud Waste Detector",
-  "description": "Find AWS waste (idle EC2, unattached EBS, unused IPs, old snapshots), ranked by dollars. Read-only.",
+  "description": "Find AWS waste: idle EC2/RDS/NAT/load balancers, EBS, IPs, snapshots, AMIs, logs. Read-only.",
   "websiteUrl": "https://cloudwastedetector.pages.dev",
   "repository": {
     "url": "https://github.com/vikasnarayantripathi/cloudwaste",
     "source": "github"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "cloud-waste-detector-mcp",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "runtimeHint": "uvx",
-      "transport": { "type": "stdio" },
+      "transport": {
+        "type": "stdio"
+      },
       "environmentVariables": [
         {
           "name": "AWS_PROFILE",

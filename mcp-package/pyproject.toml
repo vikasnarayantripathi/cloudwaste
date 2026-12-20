@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cloud-waste-detector-mcp"
-version = "0.1.0"
-description = "MCP server: let Claude, Cursor and other AI tools find AWS waste (idle EC2, unattached EBS, unused Elastic IPs, old snapshots). Read-only, runs locally."
+version = "0.2.0"
+description = "MCP server: let Claude, Cursor and other AI tools find AWS waste (idle EC2, RDS, NAT Gateways and load balancers, unattached or gp2 EBS, unused IPs, old snapshots and AMIs, never-expiring logs). Read-only, runs locally."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["cloud-waste-detector[mcp]==0.1.0"]
+dependencies = ["cloud-waste-detector[mcp]==0.2.0"]
 keywords = ["mcp", "aws", "finops", "cost", "claude", "cursor"]
 
 [project.scripts]

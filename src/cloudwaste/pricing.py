@@ -85,3 +85,68 @@ def ec2_monthly(instance_type: str) -> float | None:
     if hourly is None:
         return None
     return round(hourly * HOURS_PER_MONTH, 2)
+
+
+# --- networking -------------------------------------------------------------
+NAT_GATEWAY_HOUR = 0.045      # plus $0.045/GB processed
+ALB_HOUR = 0.0225             # plus LCU-hours
+NLB_HOUR = 0.0225             # plus NLCU-hours
+CLB_HOUR = 0.025              # classic load balancer
+GWLB_HOUR = 0.0125
+
+# CloudWatch Logs stored data, USD per GB-month (standard class)
+LOGS_GB_MONTH = 0.03
+
+# RDS (MySQL/PostgreSQL, Single-AZ, on-demand, us-east-1), USD per hour.
+# Multi-AZ instance deployments cost twice this. Unknown classes fall back to None.
+RDS_HOUR = {
+    "db.t3.micro": 0.017, "db.t3.small": 0.034, "db.t3.medium": 0.068,
+    "db.t3.large": 0.136, "db.t3.xlarge": 0.272, "db.t3.2xlarge": 0.544,
+    "db.t4g.micro": 0.016, "db.t4g.small": 0.032, "db.t4g.medium": 0.065,
+    "db.t4g.large": 0.129, "db.t4g.xlarge": 0.258, "db.t4g.2xlarge": 0.517,
+    "db.m5.large": 0.171, "db.m5.xlarge": 0.342, "db.m5.2xlarge": 0.684,
+    "db.m5.4xlarge": 1.368, "db.m6i.large": 0.171, "db.m6i.xlarge": 0.342,
+    "db.m6i.2xlarge": 0.684, "db.m6i.4xlarge": 1.368, "db.m6g.large": 0.152,
+    "db.m6g.xlarge": 0.304, "db.m6g.2xlarge": 0.608, "db.m7g.large": 0.168,
+    "db.m7g.xlarge": 0.336, "db.m7g.2xlarge": 0.672,
+    "db.r5.large": 0.25, "db.r5.xlarge": 0.50, "db.r5.2xlarge": 1.00,
+    "db.r6i.large": 0.25, "db.r6i.xlarge": 0.50, "db.r6i.2xlarge": 1.00,
+    "db.r6g.large": 0.225, "db.r6g.xlarge": 0.45, "db.r6g.2xlarge": 0.899,
+    "db.r7g.large": 0.239, "db.r7g.xlarge": 0.478,
+}
+RDS_STORAGE_GB_MONTH = {"gp2": 0.115, "gp3": 0.115, "io1": 0.125, "io2": 0.125,
+                        "standard": 0.10}
+RDS_IOPS_MONTH = 0.10
+
+
+def hourly_to_monthly(hourly: float) -> float:
+    return round(hourly * HOURS_PER_MONTH, 2)
+
+
+def rds_monthly(instance_class: str, multi_az: bool, storage_type: str | None,
+                allocated_gb: int | None, iops: int | None = None,
+                include_instance: bool = True) -> float | None:
+    storage = RDS_STORAGE_GB_MONTH.get(storage_type or "gp2", 0.115) * (allocated_gb or 0)
+    if storage_type in ("io1", "io2") and iops:
+        storage += RDS_IOPS_MONTH * iops
+    if multi_az:
+        storage *= 2
+    if not include_instance:
+        return round(storage, 2)
+    hourly = RDS_HOUR.get(instance_class)
+    if hourly is None:
+        return None
+    return round(hourly * HOURS_PER_MONTH * (2 if multi_az else 1) + storage, 2)
+
+
+def gp2_to_gp3_savings(size_gb: int) -> tuple[float, int, int]:
+    """Monthly saving from moving a gp2 volume to a gp3 volume with the same baseline.
+
+    gp2 gives 3 IOPS/GiB (min 100, max 16,000) and up to 250 MiB/s above 170 GiB;
+    gp3 includes 3,000 IOPS and 125 MiB/s. Returns (saving, gp3_iops, gp3_throughput).
+    """
+    iops = min(16000, max(3000, 3 * size_gb))
+    throughput = 125 if size_gb <= 170 else 250
+    gp2 = ebs_monthly("gp2", size_gb)
+    gp3 = ebs_monthly("gp3", size_gb, iops, throughput)
+    return round(gp2 - gp3, 2), iops, throughput
